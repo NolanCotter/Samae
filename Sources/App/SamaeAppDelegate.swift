@@ -12,6 +12,7 @@ final class SamaeAppDelegate: NSObject, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
     ) -> Bool {
         SamaeTerminusLifecycle.shared.install()
+        SamaeRemoteAccess.shared.bootstrap()
         return true
     }
 

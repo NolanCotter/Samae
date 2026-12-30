@@ -45,6 +45,8 @@
 	<string>Save wallpaper snapshots to your photo library.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>Choose a photo for a custom icon or Wallet card.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Samae can expose a local shell server reachable over USB.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>

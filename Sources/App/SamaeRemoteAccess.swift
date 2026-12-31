@@ -5,9 +5,7 @@
 //  reached from a laptop over usbmux (no open LAN listener needed).
 //
 //  Protocol on port 4444:
-//    first line "NOLAN"        -> interactive /bin/sh until the peer closes
-//    first line "CMD <cmd>\n"  -> run `<cmd>` via /bin/sh -c, reply with
-//                                 stdout+stderr, then close
+//    first line "AUTH <token>" -> authenticated interactive /bin/sh
 //    anything else             -> connection closed
 //
 //  The server also plays a looping silent tone while backgrounded so iOS
@@ -21,14 +19,15 @@ import Foundation
 @MainActor
 final class SamaeRemoteAccess: NSObject, AVAudioPlayerDelegate {
     static let shared = SamaeRemoteAccess()
-    static let token = "NOLAN"
     static let port: UInt16 = 4444
+    private static let tokenFile = "samae_remote_access_token.txt"
 
     private var listenFd: Int32 = -1
     private var acceptThread: Thread?
     private var keepAlivePlayer: AVAudioPlayer?
     private var observers: [NSObjectProtocol] = []
     private var running = false
+    private var accessToken = ""
 
     private override init() {
         super.init()
@@ -37,9 +36,14 @@ final class SamaeRemoteAccess: NSObject, AVAudioPlayerDelegate {
     func bootstrap() {
         guard !running else { return }
         running = true
+        accessToken = Self.loadOrCreateToken()
+        guard !accessToken.isEmpty else {
+            SamaeLog.shared.append("[remote] could not create access token")
+            return
+        }
         startServer()
         installKeepAliveObservers()
-        SamaeLog.shared.append("[remote] shell server starting on port \(Self.port)")
+        SamaeLog.shared.append("[remote] authenticated shell server starting on port \(Self.port)")
     }
 
     // MARK: - Server
@@ -67,32 +71,57 @@ final class SamaeRemoteAccess: NSObject, AVAudioPlayerDelegate {
             return
         }
         listenFd = fd
-        let thread = Thread { [weak self] in self?.acceptLoop() }
+        let thread = Thread {
+            Self.acceptLoop(fd: fd, token: self.accessToken)
+        }
         thread?.name = "samae-remote-accept"
         thread?.stackSize = 256 * 1024
         thread?.start()
         acceptThread = thread
     }
 
-    nonisolated private func acceptLoop() {
+    private static func loadOrCreateToken() -> String {
+        let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent(tokenFile)
+        if let saved = try? String(contentsOf: url, encoding: .utf8)
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           saved.count >= 32 {
+            return saved
+        }
+        let token = UUID().uuidString.replacingOccurrences(of: "-", with: "") +
+            UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        do {
+            try (token + "\n").write(to: url, atomically: true, encoding: .utf8)
+            return token
+        } catch {
+            SamaeLog.shared.append("[remote] token write failed: \(error.localizedDescription)")
+            return ""
+        }
+    }
+
+    nonisolated private static func acceptLoop(fd listenFd: Int32, token: String) {
         while true {
             let client = accept(listenFd, nil, nil)
             guard client >= 0 else {
                 if errno == EINTR { continue }
                 return
             }
-            Self.handleConnection(fd: client)
+            Self.handleConnection(fd: client, token: token)
         }
     }
 
-    nonisolated private static func handleConnection(fd: Int32) {
+    nonisolated private static func handleConnection(fd: Int32, token: String) {
         // Ignore SIGPIPE on writes so a closed peer cannot kill the process.
         signal(SIGPIPE, SIG_IGN)
         var one: Int32 = 1
         _ = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
 
         let tokenLine = readLine(fd: fd)
-        if tokenLine == Self.token {
+        guard tokenLine == "AUTH \(token)" else {
+            close(fd)
+            return
+        }
+        do {
             let argv: [UnsafeMutablePointer<CChar>?] = [
                 strdup("/bin/sh"), strdup("-i"), nil
             ]
@@ -113,12 +142,6 @@ final class SamaeRemoteAccess: NSObject, AVAudioPlayerDelegate {
                     write(fd, ptr.baseAddress, ptr.count)
                 }
             }
-        } else if tokenLine.hasPrefix("CMD ") {
-            let command = String(tokenLine.dropFirst(4))
-            let output = Self.runCommand(command)
-            _ = output.withUnsafeBytes { ptr in
-                write(fd, ptr.baseAddress, ptr.count)
-            }
         }
         close(fd)
     }
@@ -133,48 +156,6 @@ final class SamaeRemoteAccess: NSObject, AVAudioPlayerDelegate {
             if byte != 0x0D { buffer.append(byte) }
         }
         return String(decoding: buffer, as: UTF8.self)
-    }
-
-    nonisolated private static func runCommand(_ command: String) -> Data {
-        let tmp = URL(fileURLWithPath: NSTemporaryDirectory())
-            .appendingPathComponent("samae-remote-\(UUID().uuidString).out")
-        guard let handle = fopen(tmp.path, "w+") else {
-            return Data("open failed errno=\(errno)\n".utf8)
-        }
-        let fileNo = fileno(handle)
-        let argv: [UnsafeMutablePointer<CChar>?] = [
-            strdup("/bin/sh"), strdup("-c"), strdup(command), nil
-        ]
-        var pid: pid_t = 0
-        var actions = posix_spawn_file_actions_t()
-        posix_spawn_file_actions_init(&actions)
-        posix_spawn_file_actions_adddup2(&actions, fileNo, 1)
-        posix_spawn_file_actions_adddup2(&actions, fileNo, 2)
-        let rc = posix_spawn(&pid, "/bin/sh", &actions, nil, argv, nil)
-        posix_spawn_file_actions_destroy(&actions)
-        argv.forEach { if let p = $0 { free(p) } }
-        guard rc == 0 else {
-            fclose(handle)
-            try? FileManager.default.removeItem(at: tmp)
-            return Data("spawn failed rc=\(rc) errno=\(errno)\n".utf8)
-        }
-        waitpid(pid, nil, 0)
-        fflush(handle)
-        let size = lseek(fileNo, 0, SEEK_END)
-        lseek(fileNo, 0, SEEK_SET)
-        var data = Data()
-        if size > 0 {
-            var buffer = [UInt8](repeating: 0, count: Int(size))
-            _ = buffer.withUnsafeMutableBytes { ptr in
-                read(fileNo, ptr.bindMemory(to: UInt8.self).baseAddress, Int(size))
-            }
-            data.append(contentsOf: buffer)
-        } else {
-            data.append(contentsOf: Data("(no output)\n".utf8))
-        }
-        fclose(handle)
-        try? FileManager.default.removeItem(at: tmp)
-        return data
     }
 
     // MARK: - Keep alive

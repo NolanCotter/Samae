@@ -50,7 +50,7 @@ jobs:
       - name: Select Xcode
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: '27.1'
+          xcode-version: '26.6'
 
       - name: Compute build cache key
         id: cache-key

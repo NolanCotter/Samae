@@ -35,7 +35,7 @@ jobs:
   build:
     # Xcode 27 lives on GitHub's xcode-27 image (the macos-15 image only has
     # Xcode 26.3, whose SDK predates the HOST_VM_INFO64 layout used by Terminus).
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 30
     env:
       REF: ${{ inputs.ref || github.ref }}
